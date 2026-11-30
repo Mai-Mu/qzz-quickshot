@@ -5,6 +5,7 @@ from PySide6.QtCore import QLockFile, QRect, QSettings, QSize, QStandardPaths, Q
 from PySide6.QtGui import QFont, QIcon, QImage, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
@@ -20,18 +21,21 @@ from PySide6.QtWidgets import (
 
 from . import __version__
 from .capture import CaptureOverlay
+from .copy_toast import CopyToast
 from .hotkey import DEFAULT_HOTKEY, GlobalHotkey
 from .pin import PinnedImage, wait_for_recognition
 
 
 _PORTABLE = QKeySequence.SequenceFormat.PortableText
 _SETTINGS_KEY = "capture/shortcut"
+_EDIT_TOOLBAR_KEY = "capture/showEditToolbar"
 _TRAY_HINT_KEY = "startup/trayHintShown"
 
 
 class ShortcutDialog(QDialog):
-    def __init__(self, current: QKeySequence, save_shortcut):
+    def __init__(self, current: QKeySequence, save_shortcut, *, show_edit_toolbar: bool = False):
         super().__init__()
+        self._current = current
         self._save_shortcut = save_shortcut
         self.setObjectName("shortcutDialog")
         self.setWindowTitle("瞬截 · 设置")
@@ -52,6 +56,13 @@ class ShortcutDialog(QDialog):
         form = QHBoxLayout()
         form.addWidget(self._editor, 1)
         form.addWidget(reset)
+
+        self._edit_toolbar = QCheckBox("显示底部编辑工具栏")
+        self._edit_toolbar.setObjectName("showEditToolbar")
+        self._edit_toolbar.setChecked(show_edit_toolbar)
+        toolbar_hint = QLabel("关闭后仍可按 P 贴图、Enter 复制截图、Ctrl+S 保存。")
+        toolbar_hint.setObjectName("editToolbarHint")
+        toolbar_hint.setWordWrap(True)
 
         self._error = QLabel()
         self._error.setObjectName("shortcutError")
@@ -78,6 +89,9 @@ class ShortcutDialog(QDialog):
         layout.addWidget(title)
         layout.addLayout(form)
         layout.addWidget(self._error)
+        layout.addSpacing(6)
+        layout.addWidget(self._edit_toolbar)
+        layout.addWidget(toolbar_hint)
         layout.addLayout(footer)
         self.setStyleSheet("""
             QDialog#shortcutDialog { background: #f4f7f8; color: #183438; }
@@ -85,6 +99,8 @@ class ShortcutDialog(QDialog):
             QLabel#shortcutTitle { color: #102c30; font-size: 15px; font-weight: 700; }
             QLabel#applicationVersion { color: #506971; font-size: 11px; }
             QLabel#shortcutError { color: #ab3231; }
+            QLabel#editToolbarHint { color: #506971; font-size: 11px; }
+            QCheckBox { color: #183438; spacing: 7px; }
             QLineEdit { background: white; border: 1px solid #b8cbce; border-radius: 5px;
                          padding: 5px 7px; color: #183438; }
             QLineEdit:focus { border-color: #087e86; }
@@ -98,9 +114,15 @@ class ShortcutDialog(QDialog):
     def _clear_error(self) -> None:
         self._error.hide()
 
+    @property
+    def show_edit_toolbar(self) -> bool:
+        return self._edit_toolbar.isChecked()
+
     def _apply(self) -> None:
         try:
-            self._save_shortcut(self._editor.keySequence())
+            shortcut = self._editor.keySequence()
+            if shortcut != self._current:
+                self._save_shortcut(shortcut)
         except ValueError as error:
             self._error.setText(str(error))
             self._error.show()
@@ -116,15 +138,19 @@ class Quickshot:
         self._settings_open = False
         self._pins: dict[int, PinnedImage] = {}
 
-        self._capture = CaptureOverlay()
+        show_edit_toolbar = self._settings.value(_EDIT_TOOLBAR_KEY, False, bool)
+        self._capture = CaptureOverlay(show_edit_toolbar=show_edit_toolbar)
+        self._copy_toast = CopyToast()
         self._capture.image_copied.connect(self._copy_image)
         self._capture.image_pinned.connect(self._pin_image)
         self._capture.image_saved.connect(self._image_saved)
+        self._capture.qr_copied.connect(self._copy_toast.show_qr_copy)
+        self._capture.ocr_copied.connect(self._copy_toast.show_text_copy)
 
         self._menu = QMenu()
         self._capture_action = self._menu.addAction("开始截图")
         self._capture_action.triggered.connect(lambda: QTimer.singleShot(0, self.start_capture))
-        self._menu.addAction("设置…", self._edit_shortcut)
+        self._menu.addAction("设置…", self._edit_settings)
         self._menu.addSeparator()
         self._menu.addAction("退出瞬截", application.quit)
 
@@ -159,6 +185,7 @@ class Quickshot:
         if self._settings_open:
             return
         try:
+            self._copy_toast.hide()
             self._capture.start()
         except RuntimeError as error:
             self._notice("截图失败", str(error))
@@ -176,12 +203,19 @@ class Quickshot:
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
             self.start_capture()
 
-    def _edit_shortcut(self) -> None:
+    def _edit_settings(self) -> None:
         if self._settings_open:
             return
         self._settings_open = True
         try:
-            ShortcutDialog(self._shortcut, self._set_shortcut).exec()
+            dialog = ShortcutDialog(
+                self._shortcut, self._set_shortcut,
+                show_edit_toolbar=self._settings.value(_EDIT_TOOLBAR_KEY, False, bool),
+            )
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self._capture.set_edit_toolbar_visible(dialog.show_edit_toolbar)
+                self._settings.setValue(_EDIT_TOOLBAR_KEY, dialog.show_edit_toolbar)
+                self._settings.sync()
         finally:
             self._settings_open = False
 
@@ -214,6 +248,7 @@ class Quickshot:
     def _close(self) -> None:
         self._hotkey.close()
         self._tray.hide()
+        self._copy_toast.close()
         for pin in tuple(self._pins.values()):
             pin.close()
         self._capture.shutdown()

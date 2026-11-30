@@ -160,7 +160,7 @@ def recognize(image: QImage, cancelled: Event | None = None) -> OcrText:
     # Stream pixels to the local OCR child without writing screenshots to disk.
     buffer = QBuffer()
     if not buffer.open(QIODevice.OpenModeFlag.WriteOnly) or not image.save(buffer, "BMP"):
-        raise OcrError("无法读取贴图")
+        raise OcrError("无法读取待识别的图像")
     image_bytes = bytes(buffer.data())
     buffer.close()
     if cancelled is not None and cancelled.is_set():

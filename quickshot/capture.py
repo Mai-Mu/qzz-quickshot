@@ -1,12 +1,14 @@
-"""Single-screen capture, selection controls, and QR recognition."""
+"""Single-screen capture, selection controls, and recognition."""
 
 from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
+from threading import Event
 
 from PySide6.QtCore import (
     QEvent,
@@ -46,6 +48,7 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
     QRegion,
+    QScreen,
     QShortcut,
     QShowEvent,
 )
@@ -66,6 +69,7 @@ from PySide6.QtWidgets import (
 from .annotations import AnnotationLayer, AnnotationStyle, Mark, annotation_font
 from .cursors import CROSSHAIR, CanvasCursors, Pointer, ToolPointer, is_canvas_cursor_message
 from .magnifier import PixelMagnifier
+from .ocr import OcrError, recognize
 from .qr import decode_qr
 from .toolbar import CaptureToolbar
 
@@ -85,16 +89,16 @@ _INFO_STYLE = """
     }
 """
 _SIDE_STYLE = """
-    QFrame#captureSideTools, QLabel#captureQrStatus {
+    QFrame#captureSideTools, QLabel#captureRecognitionStatus {
         background: #192b31; border: 1px solid #496c72; border-radius: 6px;
     }
-    QToolButton#scanQr {
+    QFrame#captureSideTools QToolButton {
         background: transparent; border: 1px solid transparent; border-radius: 4px;
     }
-    QToolButton#scanQr:hover, QToolButton#scanQr:focus {
+    QFrame#captureSideTools QToolButton:hover, QFrame#captureSideTools QToolButton:focus {
         background: #2b4249; border-color: #65828a;
     }
-    QLabel#captureQrStatus { color: #deeeee; padding: 4px 8px; }
+    QLabel#captureRecognitionStatus { color: #deeeee; padding: 4px 8px; }
 """
 
 _RESIZE_CURSORS = {
@@ -111,7 +115,7 @@ _HANDLE_RADIUS = 3.5
 _OUTLINE_PADDING = 7.0
 _AREA_TOOLS = {"rectangle", "ellipse", "mosaic", "blur"}
 _PATH_TOOLS = {"pen", "highlight", "eraser", "mosaic_brush"}
-_BRUSH_CURSORS = {"pen": "pen", "eraser": "eraser", "mosaic_brush": "eraser"}
+_BRUSH_CURSORS = {"pen": "pen", "highlight": "pen", "eraser": "eraser", "mosaic_brush": "eraser"}
 _ENDPOINT_TOOLS = {"arrow", "line"}
 _TEXT_OUTLINE_PADDING = 3
 _TEXT_OUTLINE_HIT = 3
@@ -144,6 +148,27 @@ def _qr_icon() -> QIcon:
     path.lineTo(17, 17)
     path.lineTo(13, 17)
     painter.drawPath(path)
+    painter.end()
+    image.setDevicePixelRatio(2)
+    return QIcon(image)
+
+
+def _ocr_icon() -> QIcon:
+    image = QPixmap(40, 40)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.scale(2, 2)
+    painter.setPen(QPen(QColor("#deeeee"), 1.55, Qt.PenStyle.SolidLine,
+                        Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    corners = QPainterPath()
+    for x, y, dx, dy in ((3, 3, 4, 4), (17, 3, -4, 4), (3, 17, 4, -4), (17, 17, -4, -4)):
+        corners.moveTo(x, y + dy)
+        corners.lineTo(x, y)
+        corners.lineTo(x + dx, y)
+    painter.drawPath(corners)
+    for y, right in ((7, 13), (10, 13), (13, 11)):
+        painter.drawLine(QPointF(7, y), QPointF(right, y))
     painter.end()
     image.setDevicePixelRatio(2)
     return QIcon(image)
@@ -205,27 +230,39 @@ def _selection_outline(rect: QRectF) -> QRegion:
     return outer if inner.isEmpty() else outer.subtracted(QRegion(inner.toAlignedRect()))
 
 
-class _QrSignals(QObject):
-    finished = Signal(int, str, bool)
+class _RecognitionSignals(QObject):
+    finished = Signal(int, str, str, str)
 
 
-class _QrScan(QRunnable):
-    def __init__(self, revision: int, image: QImage) -> None:
+class _RecognitionJob(QRunnable):
+    def __init__(self, revision: int, kind: str, image: QImage, cancelled: Event) -> None:
         super().__init__()
         self._revision = revision
+        self._kind = kind
         self._image = image
-        self.signals = _QrSignals()
+        self._cancelled = cancelled
+        self.signals = _RecognitionSignals()
 
     def run(self) -> None:
+        if self._cancelled.is_set():
+            return
         text = ""
-        failed = False
+        error = ""
         try:
-            text = decode_qr(self._image)
+            if self._kind == "二维码":
+                text = decode_qr(self._image)
+            else:
+                result = recognize(self._image, self._cancelled)
+                text = result.selected_text(0, len(result.glyphs))
+        except OcrError as exc:
+            error = str(exc)
         except Exception:
-            failed = True
-            logger.exception("二维码识别失败")
+            error = f"{self._kind}识别失败"
+            logger.exception("%s", error)
+        if self._cancelled.is_set():
+            return
         try:
-            self.signals.finished.emit(self._revision, text, failed)
+            self.signals.finished.emit(self._revision, self._kind, text, error)
         except RuntimeError:
             # Qt may have released Python signal objects during interpreter shutdown.
             return
@@ -280,8 +317,10 @@ class CaptureOverlay(QWidget):
     image_copied = Signal(QImage)
     image_pinned = Signal(QImage, QRect)
     image_saved = Signal(str, QSize, int)
+    qr_copied = Signal(str, QScreen)
+    ocr_copied = Signal(str, QScreen)
 
-    def __init__(self) -> None:
+    def __init__(self, *, show_edit_toolbar: bool = False) -> None:
         super().__init__(
             None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -316,14 +355,16 @@ class CaptureOverlay(QWidget):
         self._text_outline = QRectF()
         self._text_drag_offset: QPointF | None = None
         self._revision = 0
-        self._qr_pool = QThreadPool(self)
-        self._qr_pool.setMaxThreadCount(1)
+        self._recognition_pool = QThreadPool(self)
+        self._recognition_pool.setMaxThreadCount(1)
+        self._recognition_cancelled: Event | None = None
         self._info_timer = QTimer(self)
         self._info_timer.setSingleShot(True)
         self._info_timer.setInterval(16)
         self._info_timer.timeout.connect(self._position_info)
         self._magnifier = PixelMagnifier(self)
         self._magnifier_hold = False
+        self._show_edit_toolbar = show_edit_toolbar
 
         self._toolbar = CaptureToolbar(self)
         self._toolbar.setObjectName("captureActions")
@@ -359,27 +400,21 @@ class CaptureOverlay(QWidget):
         side_layout = QVBoxLayout(self._side_tools)
         side_layout.setContentsMargins(4, 3, 4, 3)
         side_layout.setSpacing(2)
-        self._qr_button = QToolButton(self._side_tools)
-        self._qr_button.setObjectName("scanQr")
-        self._qr_button.setIcon(_qr_icon())
-        self._qr_button.setIconSize(QSize(17, 17))
-        self._qr_button.setFixedSize(27, 25)
-        self._qr_button.setAccessibleName("扫描二维码")
-        self._qr_button.setToolTip("扫描选区二维码并复制内容")
-        self._qr_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self._qr_button.clicked.connect(self._scan_qr)
+        self._qr_button = self._recognition_button("scanQr", "二维码", _qr_icon(), self._scan_qr)
+        self._ocr_button = self._recognition_button("scanOcr", "文字（OCR）", _ocr_icon(), self._scan_ocr)
         side_layout.addWidget(self._qr_button)
+        side_layout.addWidget(self._ocr_button)
         self._side_tools.hide()
 
-        self._qr_status = QLabel(self)
-        self._qr_status.setObjectName("captureQrStatus")
-        self._qr_status.setStyleSheet(_SIDE_STYLE)
-        self._qr_status.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self._qr_status.hide()
-        self._qr_status_timer = QTimer(self)
-        self._qr_status_timer.setSingleShot(True)
-        self._qr_status_timer.setInterval(1800)
-        self._qr_status_timer.timeout.connect(self._qr_status.hide)
+        self._recognition_status = QLabel(self)
+        self._recognition_status.setObjectName("captureRecognitionStatus")
+        self._recognition_status.setStyleSheet(_SIDE_STYLE)
+        self._recognition_status.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._recognition_status.hide()
+        self._recognition_status_timer = QTimer(self)
+        self._recognition_status_timer.setSingleShot(True)
+        self._recognition_status_timer.setInterval(1800)
+        self._recognition_status_timer.timeout.connect(self._recognition_status.hide)
 
         self._text_editor = _InlineTextEditor(self)
         self._text_editor.setObjectName("annotationTextInput")
@@ -404,6 +439,31 @@ class CaptureOverlay(QWidget):
             shortcut.setAutoRepeat(False)
             shortcut.activated.connect(slot)
             self._capture_shortcuts.append(shortcut)
+
+    def _recognition_button(self, name: str, target: str, icon: QIcon, callback: Callable[[], None]) -> QToolButton:
+        button = QToolButton(self._side_tools)
+        button.setObjectName(name)
+        button.setIcon(icon)
+        button.setIconSize(QSize(17, 17))
+        button.setFixedSize(27, 25)
+        button.setAccessibleName(f"识别{target}")
+        button.setToolTip(f"识别{target}并复制，成功后退出截图")
+        button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        button.clicked.connect(callback)
+        return button
+
+    def set_edit_toolbar_visible(self, enabled: bool) -> None:
+        if enabled == self._show_edit_toolbar:
+            return
+        self._show_edit_toolbar = enabled
+        if not enabled:
+            self._toolbar.hide()
+            self._set_tool("")
+            self._toolbar.reset()
+            self._toolbar.set_history(self._annotations.can_undo(), self._annotations.can_redo())
+        if self.isVisible() and not self._crop.isNull():
+            self._position_controls()
+            self._toolbar.setVisible(enabled)
 
     def start(self) -> bool:
         if self.isVisible():
@@ -604,7 +664,7 @@ class CaptureOverlay(QWidget):
 
     def _begin_selection_edit(self, origin: QPointF) -> None:
         self._origin = origin
-        self._invalidate_qr()
+        self._invalidate_recognition()
         self._crop = QImage()
         self._toolbar.hide()
         self._side_tools.hide()
@@ -746,7 +806,7 @@ class CaptureOverlay(QWidget):
         if not crop_rect.isEmpty():
             self._crop = self._frame.copy(crop_rect)
             self._position_controls()
-            self._toolbar.show()
+            self._toolbar.setVisible(self._show_edit_toolbar)
             self._side_tools.show()
         else:
             self._info.hide()
@@ -780,9 +840,9 @@ class CaptureOverlay(QWidget):
             return Qt.CursorShape.SizeAllCursor
         drag = self._mark_drag
         if self._tool in _BRUSH_CURSORS and (drag is not None or self._selection.contains(point)):
-            mark = drag.current if drag is not None else self._current_selected_mark()
-            style = mark.style if mark is not None and mark.kind == self._tool else self._toolbar.style_for(self._tool)
-            return ToolPointer(_BRUSH_CURSORS[self._tool], style.width, style.color if self._tool == "pen" else "")
+            style = drag.current.style if drag is not None else self._toolbar.style_for(self._tool)
+            cursor = _BRUSH_CURSORS[self._tool]
+            return ToolPointer(cursor, style.width, style.color if cursor == "pen" else "")
         if drag is not None:
             if isinstance(drag.handle, str):
                 return _RESIZE_CURSORS[drag.handle]
@@ -932,15 +992,16 @@ class CaptureOverlay(QWidget):
 
 
     def _begin_mark(self, point: QPointF) -> None:
-        self._invalidate_qr()
+        self._invalidate_recognition()
         kind = self._tool
         if kind == "polyline" and self._polyline_points:
             self._append_polyline(point)
             return
-        handle = self._mark_handle_at(point)
-        index = self._selected_mark if handle is not None else None
-        if index is None and kind not in {"eraser", "mosaic_brush"}:
-            index = self._annotations.hit_test(point, kind)
+        handle = None
+        index = None
+        if kind not in _PATH_TOOLS:
+            handle = self._mark_handle_at(point)
+            index = self._selected_mark if handle is not None else self._annotations.hit_test(point, kind)
         self._select_mark(index)
         if index is not None:
             mark = self._annotations.get(index)
@@ -1023,7 +1084,7 @@ class CaptureOverlay(QWidget):
             self._annotations.replace(drag.index, drag.current)
         else:
             index = self._annotations.add(drag.current)
-            if drag.current.kind not in {"eraser", "mosaic_brush"}:
+            if drag.current.kind not in _PATH_TOOLS:
                 self._select_mark(index)
         self._update_annotation_view()
 
@@ -1092,9 +1153,15 @@ class CaptureOverlay(QWidget):
     def _position_controls(self) -> None:
         if self._selection.isEmpty():
             return
+        self._position_info()
+        if self._show_edit_toolbar:
+            self._position_edit_toolbar()
+        self._position_side_tools()
+        self._schedule_cursor_refresh()
+
+    def _position_edit_toolbar(self) -> None:
         margin = 8
         gap = 6
-        self._position_info()
         self._toolbar.adjustSize()
         desired_x = math.ceil(self._selection.right()) - self._toolbar.width()
         x = max(margin, min(desired_x, self.width() - self._toolbar.width() - margin))
@@ -1111,8 +1178,6 @@ class CaptureOverlay(QWidget):
             desired_y = math.floor(self._selection.bottom()) - self._toolbar.height() - gap
         y = max(margin, min(desired_y, self.height() - self._toolbar.height() - margin))
         self._toolbar.move(x, y)
-        self._position_side_tools()
-        self._schedule_cursor_refresh()
 
     def _position_info(self) -> None:
         crop = self._physical_crop()
@@ -1145,7 +1210,7 @@ class CaptureOverlay(QWidget):
         x = max(margin, min(right, self.width() - width - margin))
         y = max(margin, min(math.floor(self._selection.top()), self.height() - height - margin))
         bottom_tools = self._toolbar.geometry()
-        if QRect(x, y, width, height).intersects(bottom_tools):
+        if self._show_edit_toolbar and QRect(x, y, width, height).intersects(bottom_tools):
             below = bottom_tools.bottom() + gap + 1
             above = bottom_tools.top() - height - gap
             if below + height <= self.height() - margin:
@@ -1153,36 +1218,40 @@ class CaptureOverlay(QWidget):
             elif above >= margin:
                 y = above
         self._side_tools.move(x, y)
-        if self._qr_status.isVisible():
-            self._position_qr_status()
+        if self._recognition_status.isVisible():
+            self._position_recognition_status()
 
-    def _position_qr_status(self) -> None:
+    def _position_recognition_status(self) -> None:
         margin, gap = 8, 6
-        self._qr_status.adjustSize()
+        status = self._recognition_status
+        status.adjustSize()
         x = self._side_tools.geometry().right() + gap + 1
-        if x + self._qr_status.width() > self.width() - margin:
-            x = self._side_tools.x() - self._qr_status.width() - gap
-        y = self._side_tools.y() + (self._side_tools.height() - self._qr_status.height()) // 2
-        self._qr_status.move(max(margin, x), max(margin, y))
+        if x + status.width() > self.width() - margin:
+            x = self._side_tools.x() - status.width() - gap
+        y = self._side_tools.y() + (self._side_tools.height() - status.height()) // 2
+        status.move(max(margin, x), max(margin, y))
 
-    def _show_qr_status(self, text: str, *, temporary: bool = True) -> None:
-        self._qr_status.setText(text)
-        self._position_qr_status()
-        self._qr_status.show()
-        self._qr_status.raise_()
+    def _show_recognition_status(self, text: str, *, temporary: bool = True) -> None:
+        self._recognition_status.setText(text)
+        self._position_recognition_status()
+        self._recognition_status.show()
+        self._recognition_status.raise_()
         if temporary:
-            self._qr_status_timer.start()
+            self._recognition_status_timer.start()
 
-    def _invalidate_qr(self) -> None:
+    def _invalidate_recognition(self) -> None:
         self._revision += 1
-        self._qr_pool.clear()
-        self._qr_status_timer.stop()
-        self._qr_status.hide()
+        if self._recognition_cancelled is not None:
+            self._recognition_cancelled.set()
+            self._recognition_cancelled = None
+        self._recognition_pool.clear()
+        self._recognition_status_timer.stop()
+        self._recognition_status.hide()
 
     def _reset_selection(self) -> None:
         self._info_timer.stop()
         self._magnifier.dismiss(clear=True)
-        self._invalidate_qr()
+        self._invalidate_recognition()
         self._cancel_text()
         self._origin = None
         self._resize_handle = None
@@ -1206,7 +1275,7 @@ class CaptureOverlay(QWidget):
 
     @Slot(str)
     def _set_tool(self, kind: str) -> None:
-        if kind == self._tool:
+        if kind == self._tool or (kind and not self._show_edit_toolbar):
             return
         self._commit_text()
         self._finish_polyline()
@@ -1381,7 +1450,7 @@ class CaptureOverlay(QWidget):
         self._update_annotation_view()
 
     def _update_annotation_view(self) -> None:
-        self._invalidate_qr()
+        self._invalidate_recognition()
         self._toolbar.set_history(
             bool(self._polyline_points) or self._annotations.can_undo(),
             not self._polyline_points and self._annotations.can_redo(),
@@ -1424,7 +1493,7 @@ class CaptureOverlay(QWidget):
     @Slot()
     def shutdown(self) -> None:
         self.close()
-        self._qr_pool.waitForDone()
+        self._recognition_pool.waitForDone()
         self._cursors.close()
 
     @Slot()
@@ -1481,24 +1550,35 @@ class CaptureOverlay(QWidget):
 
     @Slot()
     def _scan_qr(self) -> None:
+        self._scan_selection("二维码")
+
+    @Slot()
+    def _scan_ocr(self) -> None:
+        self._scan_selection("文字")
+
+    def _scan_selection(self, kind: str) -> None:
         image = self._output_image()
         if image.isNull() or not self.isVisible():
             return
-        self._invalidate_qr()
-        self._show_qr_status("正在识别二维码…", temporary=False)
-        scan = _QrScan(self._revision, image)
-        scan.signals.finished.connect(self._qr_finished)
-        self._qr_pool.start(scan)
+        self._invalidate_recognition()
+        self._show_recognition_status(f"正在识别{kind}…", temporary=False)
+        cancelled = Event()
+        self._recognition_cancelled = cancelled
+        scan = _RecognitionJob(self._revision, kind, image, cancelled)
+        scan.signals.finished.connect(self._recognition_finished)
+        self._recognition_pool.start(scan)
 
-    @Slot(int, str, bool)
-    def _qr_finished(self, revision: int, text: str, failed: bool) -> None:
+    @Slot(int, str, str, str)
+    def _recognition_finished(self, revision: int, kind: str, text: str, error: str) -> None:
         if revision != self._revision or not self.isVisible():
             return
+        self._recognition_cancelled = None
         if text:
+            screen = self.screen()
             QApplication.clipboard().setText(text)
-            self._show_qr_status("二维码内容已复制")
-        elif failed:
-            self._show_qr_status("二维码识别失败")
+            self._finish()
+            copied = self.qr_copied if kind == "二维码" else self.ocr_copied
+            copied.emit(text, screen)
         else:
-            self._show_qr_status("未识别到二维码")
+            self._show_recognition_status(error or f"未识别到{kind}")
 
