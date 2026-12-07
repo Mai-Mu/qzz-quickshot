@@ -1,4 +1,4 @@
-"""A brief, noninteractive clipboard confirmation on the capture screen."""
+"""A brief, noninteractive recognition result on the capture screen."""
 
 from PySide6.QtCore import QPointF, QRectF, QTimer, Qt
 from PySide6.QtGui import (
@@ -65,20 +65,27 @@ class CopyToast(QWidget):
         self._body_font.setPixelSize(14)
         self._title = ""
         self._lines: tuple[str, ...] = ()
+        self._failed = False
         self._timer = QTimer(self, singleShot=True, interval=2000)
         self._timer.timeout.connect(self.hide)
 
     def show_qr_copy(self, text: str, screen: QScreen | None = None) -> None:
-        self._show_copy(text, screen, "已复制", "二维码已复制")
+        self._show_message(text, screen, "已复制", "二维码已复制")
 
     def show_text_copy(self, _text: str, screen: QScreen | None = None) -> None:
-        self._show_copy("", screen, "已复制文本", "已复制文本")
+        self._show_message("", screen, "已复制文本", "已复制文本")
 
-    def _show_copy(self, text: str, screen: QScreen | None, title: str, accessible_title: str) -> None:
+    def show_recognition_failure(self, message: str, screen: QScreen | None = None) -> None:
+        self._show_message(message, screen, "识别失败", "识别失败", failed=True)
+
+    def _show_message(
+        self, text: str, screen: QScreen | None, title: str, accessible_title: str, *, failed: bool = False,
+    ) -> None:
         screen = screen or QGuiApplication.primaryScreen()
         if screen is None:
             return
         self._title = title
+        self._failed = failed
         self.setAccessibleName(accessible_title)
         area = screen.availableGeometry()
         width_limit = max(1, min(440, area.width() - 2 * _SCREEN_MARGIN))
@@ -110,15 +117,21 @@ class CopyToast(QWidget):
         painter.setBrush(QColor(18, 37, 45, 219))
         painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
 
-        accent = QColor("#9be9d4")
+        accent = QColor("#ffc891" if self._failed else "#9be9d4")
         icon_y = 25.0 if self._lines else self.height() / 2
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(91, 212, 184, 53))
+        painter.setBrush(QColor(247, 169, 97, 58) if self._failed else QColor(91, 212, 184, 53))
         painter.drawEllipse(QPointF(29, icon_y), 12, 12)
-        check = QPainterPath(QPointF(24, icon_y))
-        check.lineTo(27.5, icon_y + 3.5)
-        check.lineTo(34, icon_y - 3.5)
-        painter.strokePath(check, QPen(accent, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        icon_pen = QPen(accent, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        if self._failed:
+            painter.setPen(icon_pen)
+            painter.drawLine(QPointF(29, icon_y - 5), QPointF(29, icon_y + 1))
+            painter.drawPoint(QPointF(29, icon_y + 5))
+        else:
+            check = QPainterPath(QPointF(24, icon_y))
+            check.lineTo(27.5, icon_y + 3.5)
+            check.lineTo(34, icon_y - 3.5)
+            painter.strokePath(check, icon_pen)
 
         painter.setFont(self._title_font)
         painter.setPen(accent)

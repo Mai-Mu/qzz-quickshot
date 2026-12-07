@@ -29,7 +29,6 @@ from .pin import PinnedImage, wait_for_recognition
 _PORTABLE = QKeySequence.SequenceFormat.PortableText
 _SETTINGS_KEY = "capture/shortcut"
 _EDIT_TOOLBAR_KEY = "capture/showEditToolbar"
-_TRAY_HINT_KEY = "startup/trayHintShown"
 
 
 class ShortcutDialog(QDialog):
@@ -146,6 +145,7 @@ class Quickshot:
         self._capture.image_saved.connect(self._image_saved)
         self._capture.qr_copied.connect(self._copy_toast.show_qr_copy)
         self._capture.ocr_copied.connect(self._copy_toast.show_text_copy)
+        self._capture.recognition_failed.connect(self._copy_toast.show_recognition_failure)
 
         self._menu = QMenu()
         self._capture_action = self._menu.addAction("开始截图")
@@ -166,20 +166,16 @@ class Quickshot:
             message = f"{error}\n可以从托盘菜单开始截图或改键。"
             QTimer.singleShot(0, lambda: self._notice("截图快捷键未启用", message))
         self._update_tray()
-        if not self._settings.value(_TRAY_HINT_KEY, False, bool):
-            QTimer.singleShot(400, self._tray, self._show_first_start_hint)
+        QTimer.singleShot(400, self._tray, self._show_startup_hint)
         application.aboutToQuit.connect(self._close)
 
-    def _show_first_start_hint(self) -> None:
-        if (not self._tray.isVisible() or not self._tray.supportsMessages()
-                or self._settings.value(_TRAY_HINT_KEY, False, bool)):
+    def _show_startup_hint(self) -> None:
+        if not self._tray.isVisible() or not self._tray.supportsMessages():
             return
         self._tray.showMessage(
             "瞬截已启动", "瞬截正在系统托盘运行。右键点击托盘图标可打开设置。",
             QSystemTrayIcon.MessageIcon.Information, 5000,
         )
-        self._settings.setValue(_TRAY_HINT_KEY, True)
-        self._settings.sync()
 
     def start_capture(self) -> None:
         if self._settings_open:

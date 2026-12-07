@@ -119,6 +119,7 @@ _BRUSH_CURSORS = {"pen": "pen", "highlight": "pen", "eraser": "eraser", "mosaic_
 _ENDPOINT_TOOLS = {"arrow", "line"}
 _TEXT_OUTLINE_PADDING = 3
 _TEXT_OUTLINE_HIT = 3
+_CODE_TARGET = "二维码或 Data Matrix"
 
 
 @dataclass(slots=True)
@@ -249,7 +250,7 @@ class _RecognitionJob(QRunnable):
         text = ""
         error = ""
         try:
-            if self._kind == "二维码":
+            if self._kind == _CODE_TARGET:
                 text = decode_qr(self._image)
             else:
                 result = recognize(self._image, self._cancelled)
@@ -257,7 +258,7 @@ class _RecognitionJob(QRunnable):
         except OcrError as exc:
             error = str(exc)
         except Exception:
-            error = f"{self._kind}识别失败"
+            error = "扫码失败" if self._kind == _CODE_TARGET else "文字识别失败"
             logger.exception("%s", error)
         if self._cancelled.is_set():
             return
@@ -319,6 +320,7 @@ class CaptureOverlay(QWidget):
     image_saved = Signal(str, QSize, int)
     qr_copied = Signal(str, QScreen)
     ocr_copied = Signal(str, QScreen)
+    recognition_failed = Signal(str, QScreen)
 
     def __init__(self, *, show_edit_toolbar: bool = False) -> None:
         super().__init__(
@@ -400,7 +402,7 @@ class CaptureOverlay(QWidget):
         side_layout = QVBoxLayout(self._side_tools)
         side_layout.setContentsMargins(4, 3, 4, 3)
         side_layout.setSpacing(2)
-        self._qr_button = self._recognition_button("scanQr", "二维码", _qr_icon(), self._scan_qr)
+        self._qr_button = self._recognition_button("scanQr", _CODE_TARGET, _qr_icon(), self._scan_qr)
         self._ocr_button = self._recognition_button("scanOcr", "文字（OCR）", _ocr_icon(), self._scan_ocr)
         side_layout.addWidget(self._qr_button)
         side_layout.addWidget(self._ocr_button)
@@ -411,10 +413,6 @@ class CaptureOverlay(QWidget):
         self._recognition_status.setStyleSheet(_SIDE_STYLE)
         self._recognition_status.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._recognition_status.hide()
-        self._recognition_status_timer = QTimer(self)
-        self._recognition_status_timer.setSingleShot(True)
-        self._recognition_status_timer.setInterval(1800)
-        self._recognition_status_timer.timeout.connect(self._recognition_status.hide)
 
         self._text_editor = _InlineTextEditor(self)
         self._text_editor.setObjectName("annotationTextInput")
@@ -447,7 +445,7 @@ class CaptureOverlay(QWidget):
         button.setIconSize(QSize(17, 17))
         button.setFixedSize(27, 25)
         button.setAccessibleName(f"识别{target}")
-        button.setToolTip(f"识别{target}并复制，成功后退出截图")
+        button.setToolTip(f"识别{target}并复制，识别结束后退出截图")
         button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         button.clicked.connect(callback)
         return button
@@ -1231,13 +1229,11 @@ class CaptureOverlay(QWidget):
         y = self._side_tools.y() + (self._side_tools.height() - status.height()) // 2
         status.move(max(margin, x), max(margin, y))
 
-    def _show_recognition_status(self, text: str, *, temporary: bool = True) -> None:
+    def _show_recognition_status(self, text: str) -> None:
         self._recognition_status.setText(text)
         self._position_recognition_status()
         self._recognition_status.show()
         self._recognition_status.raise_()
-        if temporary:
-            self._recognition_status_timer.start()
 
     def _invalidate_recognition(self) -> None:
         self._revision += 1
@@ -1245,7 +1241,6 @@ class CaptureOverlay(QWidget):
             self._recognition_cancelled.set()
             self._recognition_cancelled = None
         self._recognition_pool.clear()
-        self._recognition_status_timer.stop()
         self._recognition_status.hide()
 
     def _reset_selection(self) -> None:
@@ -1550,7 +1545,7 @@ class CaptureOverlay(QWidget):
 
     @Slot()
     def _scan_qr(self) -> None:
-        self._scan_selection("二维码")
+        self._scan_selection(_CODE_TARGET)
 
     @Slot()
     def _scan_ocr(self) -> None:
@@ -1561,7 +1556,7 @@ class CaptureOverlay(QWidget):
         if image.isNull() or not self.isVisible():
             return
         self._invalidate_recognition()
-        self._show_recognition_status(f"正在识别{kind}…", temporary=False)
+        self._show_recognition_status(f"正在识别{kind}…")
         cancelled = Event()
         self._recognition_cancelled = cancelled
         scan = _RecognitionJob(self._revision, kind, image, cancelled)
@@ -1573,12 +1568,13 @@ class CaptureOverlay(QWidget):
         if revision != self._revision or not self.isVisible():
             return
         self._recognition_cancelled = None
+        screen = self.screen()
         if text:
-            screen = self.screen()
             QApplication.clipboard().setText(text)
-            self._finish()
-            copied = self.qr_copied if kind == "二维码" else self.ocr_copied
+        self._finish()
+        if text:
+            copied = self.qr_copied if kind == _CODE_TARGET else self.ocr_copied
             copied.emit(text, screen)
         else:
-            self._show_recognition_status(error or f"未识别到{kind}")
+            self.recognition_failed.emit(error or f"未识别到{kind}", screen)
 
