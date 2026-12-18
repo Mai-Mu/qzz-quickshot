@@ -1,3 +1,3 @@
 """瞬截 desktop screenshot tool."""
 
-__version__ = "1.2.17"
+__version__ = "1.2.19"

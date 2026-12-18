@@ -183,6 +183,8 @@ class Quickshot:
         self._capture.image_copied.connect(self._copy_image)
         self._capture.image_pinned.connect(self._pin_image)
         self._capture.image_saved.connect(self._image_saved)
+        self._capture.qr_preview.connect(self._copy_toast.show_qr_preview)
+        self._capture.qr_preview_cleared.connect(self._copy_toast.hide)
         self._capture.qr_copied.connect(self._copy_toast.show_qr_copy)
         self._capture.ocr_copied.connect(self._copy_toast.show_text_copy)
         self._capture.recognition_failed.connect(self._copy_toast.show_recognition_failure)
@@ -218,7 +220,7 @@ class Quickshot:
         )
 
     def start_capture(self) -> None:
-        if self._settings_open:
+        if self._settings_open or self._capture.isVisible():
             return
         try:
             self._copy_toast.hide()

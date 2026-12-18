@@ -318,6 +318,8 @@ class CaptureOverlay(QWidget):
     image_copied = Signal(QImage)
     image_pinned = Signal(QImage, QRect)
     image_saved = Signal(str, QSize, int)
+    qr_preview = Signal(str, QScreen)
+    qr_preview_cleared = Signal()
     qr_copied = Signal(str, QScreen)
     ocr_copied = Signal(str, QScreen)
     recognition_failed = Signal(str, QScreen)
@@ -663,6 +665,7 @@ class CaptureOverlay(QWidget):
     def _begin_selection_edit(self, origin: QPointF) -> None:
         self._origin = origin
         self._invalidate_recognition()
+        self.qr_preview_cleared.emit()
         self._crop = QImage()
         self._toolbar.hide()
         self._side_tools.hide()
@@ -806,6 +809,7 @@ class CaptureOverlay(QWidget):
             self._position_controls()
             self._toolbar.setVisible(self._show_edit_toolbar)
             self._side_tools.show()
+            self._scan_selection(_CODE_TARGET, preview_only=True)
         else:
             self._info.hide()
         self.update(_selection_outline(self._selection))
@@ -1247,6 +1251,7 @@ class CaptureOverlay(QWidget):
         self._info_timer.stop()
         self._magnifier.dismiss(clear=True)
         self._invalidate_recognition()
+        self.qr_preview_cleared.emit()
         self._cancel_text()
         self._origin = None
         self._resize_handle = None
@@ -1510,6 +1515,7 @@ class CaptureOverlay(QWidget):
     def _save(self) -> None:
         if self._crop.isNull():
             return
+        self._invalidate_recognition()
         path = self._choose_png_path()
         if not path:
             return
@@ -1551,17 +1557,26 @@ class CaptureOverlay(QWidget):
     def _scan_ocr(self) -> None:
         self._scan_selection("文字")
 
-    def _scan_selection(self, kind: str) -> None:
+    def _scan_selection(self, kind: str, *, preview_only: bool = False) -> None:
         image = self._output_image()
         if image.isNull() or not self.isVisible():
             return
         self._invalidate_recognition()
-        self._show_recognition_status(f"正在识别{kind}…")
+        if not preview_only:
+            self._show_recognition_status(f"正在识别{kind}…")
         cancelled = Event()
         self._recognition_cancelled = cancelled
         scan = _RecognitionJob(self._revision, kind, image, cancelled)
-        scan.signals.finished.connect(self._recognition_finished)
+        scan.signals.finished.connect(self._preview_finished if preview_only else self._recognition_finished)
         self._recognition_pool.start(scan)
+
+    @Slot(int, str, str, str)
+    def _preview_finished(self, revision: int, _kind: str, text: str, _error: str) -> None:
+        if revision != self._revision or not self.isVisible():
+            return
+        self._recognition_cancelled = None
+        if text.strip():
+            self.qr_preview.emit(text, self.screen())
 
     @Slot(int, str, str, str)
     def _recognition_finished(self, revision: int, kind: str, text: str, error: str) -> None:

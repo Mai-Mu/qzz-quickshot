@@ -1,4 +1,4 @@
-"""A brief, noninteractive recognition result on the capture screen."""
+"""Noninteractive selection previews and recognition results on the capture screen."""
 
 from PySide6.QtCore import QPointF, QRectF, QTimer, Qt
 from PySide6.QtGui import (
@@ -69,6 +69,9 @@ class CopyToast(QWidget):
         self._timer = QTimer(self, singleShot=True, interval=2000)
         self._timer.timeout.connect(self.hide)
 
+    def show_qr_preview(self, text: str, screen: QScreen | None = None) -> None:
+        self._show_message(text, screen, "二维码自动识别", "二维码自动识别", persistent=True)
+
     def show_qr_copy(self, text: str, screen: QScreen | None = None) -> None:
         self._show_message(text, screen, "已复制", "二维码已复制")
 
@@ -79,7 +82,8 @@ class CopyToast(QWidget):
         self._show_message(message, screen, "识别失败", "识别失败", failed=True)
 
     def _show_message(
-        self, text: str, screen: QScreen | None, title: str, accessible_title: str, *, failed: bool = False,
+        self, text: str, screen: QScreen | None, title: str, accessible_title: str, *,
+        failed: bool = False, persistent: bool = False,
     ) -> None:
         screen = screen or QGuiApplication.primaryScreen()
         if screen is None:
@@ -105,7 +109,11 @@ class CopyToast(QWidget):
         self.setGeometry(left, top, width, height)
         self.show()
         self.update()
-        self._timer.start()
+        if persistent:
+            self._timer.stop()
+            self.raise_()
+        else:
+            self._timer.start()
 
     def paintEvent(self, event: QPaintEvent) -> None:
         painter = QPainter(self)

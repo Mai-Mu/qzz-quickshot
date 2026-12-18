@@ -58,6 +58,10 @@ def archive_names(version: str) -> tuple[str, str]:
     )
 
 
+def bundle_name(version: str) -> str:
+    return Path(archive_names(version)[0]).stem
+
+
 @contextmanager
 def build_lock(path: Path):
     with path.open("a+b") as lock:
@@ -205,11 +209,11 @@ def same_contents(left: Path, right: Path) -> bool:
         return file_digest(left_file, "sha256").digest() == file_digest(right_file, "sha256").digest()
 
 
-def ensure_new_archives(output: Path, version: str) -> None:
-    for name in archive_names(version):
+def ensure_new_release(output: Path, version: str) -> None:
+    for name in (*archive_names(version), bundle_name(version)):
         target = output / name
-        if target.exists() or target.is_symlink():
-            raise FileExistsError(f"Release archive already exists: {target}")
+        if os.path.lexists(target):
+            raise FileExistsError(f"Release output already exists: {target}")
 
 
 def recover_publish(journal: Path, output: Path, version_file: Path) -> None:
@@ -223,6 +227,16 @@ def recover_publish(journal: Path, output: Path, version_file: Path) -> None:
     current = source_version(version_file.read_bytes())
     if expected != next_version(pending["previous"]) or current not in (pending["previous"], expected):
         raise RuntimeError("The source version changed while a release was being published.")
+
+    # Older journals cover only the two ZIPs. The directory keeps its file ID across a Windows rename.
+    if "bundle_id" in pending:
+        published = output / bundle_name(expected)
+        staged = session / "bundle" / APP_NAME
+        if current == expected or not staged.exists():
+            if not published.is_dir() or published.lstat().st_ino != pending["bundle_id"]:
+                raise RuntimeError(f"The release directory is missing or has changed: {published}")
+            if current != expected:
+                published.rename(staged)
 
     for name in archive_names(expected):
         published = output / name
@@ -238,12 +252,16 @@ def recover_publish(journal: Path, output: Path, version_file: Path) -> None:
 def publish(
     session: Path, journal: Path, output: Path, version_file: Path, original: bytes, stamped: bytes, version: str,
 ) -> None:
-    ensure_new_archives(output, version)
+    ensure_new_release(output, version)
     if version_file.read_bytes() != original:
         raise RuntimeError(f"{SOURCE_VERSION} changed during the build.")
+    bundle = session / "bundle" / APP_NAME
     journal_draft = session / "pending-release.json"
     journal_draft.write_text(
-        json.dumps({"previous": source_version(original), "version": version, "session": session.name}),
+        json.dumps({
+            "previous": source_version(original), "version": version, "session": session.name,
+            "bundle_id": bundle.stat().st_ino,
+        }),
         encoding="utf-8",
     )
     journal_draft.replace(journal)
@@ -257,6 +275,8 @@ def publish(
         updated_version.write_bytes(stamped)
         if version_file.read_bytes() != original:
             raise RuntimeError(f"{SOURCE_VERSION} changed during the build.")
+        # Publish the exact directory used to create and verify the Windows ZIP.
+        bundle.rename(output / bundle_name(version))
         updated_version.replace(version_file)
     except BaseException:
         recover_publish(journal, output, version_file)
@@ -282,7 +302,7 @@ def build() -> None:
         recover_publish(journal, output, version_file)
         original = version_file.read_bytes()
         version = next_version(source_version(original))
-        ensure_new_archives(output, version)
+        ensure_new_release(output, version)
         session = build_root / uuid4().hex
         session.mkdir()
         try:
@@ -304,6 +324,7 @@ def build() -> None:
 
         for name in archive_names(version):
             print(f"Release ready at {output / name}")
+        print(f"Run {output / bundle_name(version) / (PRODUCT_NAME + '.exe')}")
 
 
 if __name__ == "__main__":
