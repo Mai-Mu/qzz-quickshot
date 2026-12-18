@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from . import __version__
+from . import __version__, autostart
 from .capture import CaptureOverlay
 from .copy_toast import CopyToast
 from .hotkey import DEFAULT_HOTKEY, GlobalHotkey
@@ -29,13 +29,18 @@ from .pin import PinnedImage, wait_for_recognition
 _PORTABLE = QKeySequence.SequenceFormat.PortableText
 _SETTINGS_KEY = "capture/shortcut"
 _EDIT_TOOLBAR_KEY = "capture/showEditToolbar"
+_PROJECT_URL = "https://github.com/Mai-Mu/qzz-quickshot"
 
 
 class ShortcutDialog(QDialog):
-    def __init__(self, current: QKeySequence, save_shortcut, *, show_edit_toolbar: bool = False):
+    def __init__(
+        self, current: QKeySequence, save_shortcut, *, show_edit_toolbar: bool = False,
+        start_with_windows: bool | None = False,
+    ):
         super().__init__()
         self._current = current
         self._save_shortcut = save_shortcut
+        self._startup_was_enabled = start_with_windows is True
         self.setObjectName("shortcutDialog")
         self.setWindowTitle("瞬截 · 设置")
         self.setMinimumWidth(300)
@@ -63,6 +68,15 @@ class ShortcutDialog(QDialog):
         toolbar_hint.setObjectName("editToolbarHint")
         toolbar_hint.setWordWrap(True)
 
+        self._start_with_windows = QCheckBox("开机自启")
+        self._start_with_windows.setObjectName("startWithWindows")
+        self._start_with_windows.setChecked(start_with_windows is True)
+        self._start_with_windows.setEnabled(start_with_windows is not None)
+        self._start_with_windows.toggled.connect(self._clear_error)
+        self._start_with_windows.setToolTip(
+            "登录 Windows 时启动瞬截。" if start_with_windows is not None else "无法读取 Windows 启动项。"
+        )
+
         self._error = QLabel()
         self._error.setObjectName("shortcutError")
         self._error.setWordWrap(True)
@@ -82,6 +96,16 @@ class ShortcutDialog(QDialog):
         footer.addStretch()
         footer.addWidget(buttons)
 
+        about = QLabel(
+            f'qzz-quickshot · <a href="{_PROJECT_URL}">GitHub 源码</a> · '
+            f'<a href="{_PROJECT_URL}/blob/main/THIRD_PARTY_NOTICES.md">第三方许可</a>'
+        )
+        about.setObjectName("projectInfo")
+        about.setTextFormat(Qt.TextFormat.RichText)
+        about.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        about.setOpenExternalLinks(True)
+        about.setWordWrap(True)
+
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(8)
@@ -91,12 +115,15 @@ class ShortcutDialog(QDialog):
         layout.addSpacing(6)
         layout.addWidget(self._edit_toolbar)
         layout.addWidget(toolbar_hint)
+        layout.addWidget(self._start_with_windows)
         layout.addLayout(footer)
+        layout.addWidget(about)
         self.setStyleSheet("""
             QDialog#shortcutDialog { background: #f4f7f8; color: #183438; }
             QLabel { color: #395156; }
             QLabel#shortcutTitle { color: #102c30; font-size: 15px; font-weight: 700; }
             QLabel#applicationVersion { color: #506971; font-size: 11px; }
+            QLabel#projectInfo { color: #506971; font-size: 11px; }
             QLabel#shortcutError { color: #ab3231; }
             QLabel#editToolbarHint { color: #506971; font-size: 11px; }
             QCheckBox { color: #183438; spacing: 7px; }
@@ -118,14 +145,27 @@ class ShortcutDialog(QDialog):
         return self._edit_toolbar.isChecked()
 
     def _apply(self) -> None:
+        shortcut = self._editor.keySequence()
+        shortcut_changed = shortcut != self._current
         try:
-            shortcut = self._editor.keySequence()
-            if shortcut != self._current:
+            if shortcut_changed:
                 self._save_shortcut(shortcut)
         except ValueError as error:
             self._error.setText(str(error))
             self._error.show()
             return
+        self._current = shortcut
+        start_with_windows = self._start_with_windows.isChecked()
+        if self._start_with_windows.isEnabled() and (start_with_windows or self._startup_was_enabled):
+            try:
+                autostart.set_enabled(start_with_windows)
+            except OSError as error:
+                message = f"无法保存开机自启设置。{error}"
+                if shortcut_changed:
+                    message = f"快捷键已保存。{message}"
+                self._error.setText(message)
+                self._error.show()
+                return
         self.accept()
 
 
@@ -204,9 +244,14 @@ class Quickshot:
             return
         self._settings_open = True
         try:
+            try:
+                start_with_windows = autostart.is_enabled()
+            except OSError:
+                start_with_windows = None
             dialog = ShortcutDialog(
                 self._shortcut, self._set_shortcut,
                 show_edit_toolbar=self._settings.value(_EDIT_TOOLBAR_KEY, False, bool),
+                start_with_windows=start_with_windows,
             )
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 self._capture.set_edit_toolbar_visible(dialog.show_edit_toolbar)

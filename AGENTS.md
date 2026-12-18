@@ -17,6 +17,7 @@
 
 - 面向 Windows 11 x64，使用 Python 3.12 和 PySide6。交付源码和可解压运行的 Windows x64 程序包，程序包需包含离线识别所需的依赖和模型。
 - 托盘常驻。每次启动后通过 Windows 托盘通知提示运行位置，显示取决于系统通知设置。默认 `Ctrl+Shift+F2` 启动框选，可在托盘「设置」改键和查看版本。截取鼠标所在的单个显示器。截图画布采用小号细十字光标，画笔和荧光笔用与笔宽一致的圆点，橡皮擦用与擦除宽度一致的空心圆。截图窗口按所处区域恢复对应光标。
+- 托盘「设置」提供「开机自启」，默认关闭，保存后仅为当前 Windows 用户注册登录启动。移动解压版后可从新位置运行并保存设置以更新启动路径。设置页底部提供 GitHub 源码和第三方许可链接。
 - 框选时显示像素放大器。有选区时，以当前操作的选区角点取色并显示原始截图的物理像素坐标。`Shift` 切换 RGB 和 HEX，`C` 复制颜色。框选松手后保留选区，显示实际像素尺寸和八个拖动点，按住 `Alt` 可查看靠近鼠标的角点。
 - 框选后，可从选区内部拖动选区和批注。在批注工具激活时，先退出该工具即可拖动。右键取消当前选区，再次右键退出截图。
 - 底部编辑工具栏默认关闭，可在托盘「设置」开启并保存。关闭时仍可按 `P` 贴图、`Enter` 复制截图、`Ctrl+S` 保存。开启后的工具栏按形状、线条、画笔、荧光笔、马赛克或模糊、文字、橡皮擦、撤销、重做、取消、贴图、保存和复制排列。矩形和椭圆等同一主工具下的样式共用颜色和粗细。自定义颜色在参数栏内编辑。
@@ -33,6 +34,7 @@
 - 应用入口为 `run_quickshot.py`。源码运行使用 Python 3.12 x64 虚拟环境，按 `README.md` 安装依赖和准备 OCR 资源。
 - `quickshot/capture.py` 用 Qt 抓取当前显示器，`quickshot/magnifier.py` 显示原始像素，`quickshot/cursors.py` 管理截图画布的 Qt 和 Windows 光标。`quickshot/toolbar.py` 管理批注工具和参数，`quickshot/annotations.py` 编辑和绘制批注。`quickshot/hotkey.py` 注册 Windows 全局快捷键。`quickshot/pin.py` 负责贴图交互，`quickshot/qr.py` 调用 ZXing-C++ 识别二维码，`quickshot/ocr.py` 调用本机 Tesseract 并解析文字坐标。
 - `quickshot/copy_toast.py` 为截图扫码和 OCR 共用的桌面识别结果提示。
+- 应用图标源文件为 `quickshot/assets/quickshot.svg`。修改后同步导出同目录的 `quickshot.ico`，供托盘、窗口和 EXE 共用。ICO 包含 16、20、24、32、40、48、64、128、256 像素九档。
 - `quickshot/__init__.py` 是唯一版本来源。`scripts/build_windows.ps1` 每次成功交付 Windows 解压包和源码包后递增最后一位。同一次构建的设置页、EXE 文件属性和两个 ZIP 使用相同版本号，发布文件按版本保留。构建失败后沿用待发布号码重试。离线 OCR 引擎、简中和英文模型随运行包分发。
 - 公开仓库为 `Mai-Mu/qzz-quickshot`，默认分支为 `main`。源码和构建脚本进入 Git，虚拟环境、构建缓存、生成的 OCR 运行时及发布文件由 `.gitignore` 排除。
 - GitHub 发布使用与构建版本一致的 `vX.Y.Z` 标签，指向构建使用的源码。Windows 解压包和源码包作为 Release 附件上传。
