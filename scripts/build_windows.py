@@ -80,7 +80,7 @@ def build_lock(path: Path):
 def stage_source(destination: Path, source: bytes, version: str) -> None:
     destination.mkdir(parents=True)
     ignore = shutil.ignore_patterns("__pycache__", "*.py[cod]")
-    for directory in ("quickshot", "scripts"):
+    for directory in ("quickshot", "scripts", "tests"):
         shutil.copytree(PROJECT_ROOT / directory, destination / directory, ignore=ignore)
     for name in SOURCE_FILES:
         shutil.copyfile(PROJECT_ROOT / name, destination / name)

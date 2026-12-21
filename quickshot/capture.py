@@ -31,6 +31,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QCloseEvent,
     QColor,
+    QContextMenuEvent,
     QCursor,
     QEnterEvent,
     QFontMetricsF,
@@ -345,6 +346,7 @@ class CaptureOverlay(QWidget):
         self._crop = QImage()
         self._origin: QPointF | None = None
         self._selection = QRectF()
+        self._exit_on_right_release = False
         self._resize_handle: str | None = None
         self._resize_base = QRectF()
         self._move_base: QRect | None = None
@@ -513,8 +515,13 @@ class CaptureOverlay(QWidget):
                 self._magnifier.dismiss()
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.RightButton:
-            self._right_click(QPointF(self.mapFromGlobal(event.globalPosition().toPoint())))
+        if event.type() in (
+            QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick, QEvent.Type.MouseButtonRelease,
+        ) and event.button() == Qt.MouseButton.RightButton:
+            self._handle_right_button(event)
+            return True
+        if event.type() == QEvent.Type.ContextMenu and event.reason() == QContextMenuEvent.Reason.Mouse:
+            event.accept()
             return True
         if watched is self._text_editor and event.type() in {
             QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick,
@@ -620,7 +627,7 @@ class CaptureOverlay(QWidget):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.RightButton:
-            self._right_click(event.position())
+            self._handle_right_button(event)
             return
         if event.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
@@ -673,10 +680,17 @@ class CaptureOverlay(QWidget):
         self._update_cursor(origin)
         self._update_magnifier(origin)
 
-    def _right_click(self, point: QPointF) -> None:
-        if self._selection.isEmpty() and self._origin is None:
-            self._finish()
+    def _handle_right_button(self, event: QMouseEvent) -> None:
+        event.accept()
+        if event.type() == QEvent.Type.MouseButtonRelease:
+            if self._exit_on_right_release:
+                self._finish()
             return
+        # Closing on press would send the matching Windows button-up to the app below.
+        self._exit_on_right_release = self._selection.isEmpty() and self._origin is None
+        if self._exit_on_right_release:
+            return
+        point = self.mapFromGlobal(event.globalPosition())
         previous = self._selection
         self._reset_selection()
         self._invalidate_selection_change(previous)
@@ -719,6 +733,9 @@ class CaptureOverlay(QWidget):
         self._update_magnifier(point)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.RightButton:
+            self._handle_right_button(event)
+            return
         if event.button() != Qt.MouseButton.LeftButton:
             super().mouseReleaseEvent(event)
             return
@@ -1249,6 +1266,7 @@ class CaptureOverlay(QWidget):
 
     def _reset_selection(self) -> None:
         self._info_timer.stop()
+        self._exit_on_right_release = False
         self._magnifier.dismiss(clear=True)
         self._invalidate_recognition()
         self.qr_preview_cleared.emit()
